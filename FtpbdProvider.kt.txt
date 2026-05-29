@@ -1,0 +1,395 @@
+package com.ftpbd
+
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.utils.*
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+
+/**
+ * Provider for https://ftpbd.net
+ *
+ * Site structure (confirmed from live HTML):
+ *  - Movies   : https://ftpbd.net/movie/
+ *  - TV Shows : https://ftpbd.net/tv_shows/
+ *  - Episodes : https://ftpbd.net/episodes/{slug}/
+ *  - Search   : https://ftpbd.net/?s={query}
+ *  - Genres   : /movies_cat/{genre}/  and  /tv_shows_cat/{genre}/
+ *
+ * Video delivery:
+ *  - HLS .m3u8 URL is embedded directly as plain text inside a <video> tag
+ *    Pattern: https://www.ftpbd.net/wp-content/hls-file/.../index.m3u8
+ *  - Download links listed as: .download-links a  (li > a text)
+ *
+ * Listing cards use:  h6 > a  (title + href)  with img sibling for poster
+ * Episode sidebar on episode pages: plain numbered <a> links listing each ep
+ * Episode list on TV show page: h6 > a inside episode section
+ */
+class FtpbdProvider : MainAPI() {
+
+    override var mainUrl    = "https://ftpbd.net"
+    override var name       = "FTPBD"
+    override val supportedTypes = setOf(
+        TvType.Movie, TvType.TvSeries, TvType.Anime
+    )
+    override var lang           = "hi"   // Primarily Hindi-dubbed content
+    override val hasMainPage    = true
+    override val hasSearch      = true
+    override val hasChromecastSupport = true
+
+    // ─── Main Page categories ─────────────────────────────────────────────────
+
+    override val mainPage = mainPageOf(
+        "$mainUrl/movie/"                       to "Latest Movies",
+        "$mainUrl/tv_shows/"                    to "TV Shows",
+        "$mainUrl/movies_cat/bollywood/"        to "Bollywood",
+        "$mainUrl/movies_cat/south-indian-movies/" to "South Indian",
+        "$mainUrl/movies_cat/action/"           to "Action",
+        "$mainUrl/movies_cat/drama/"            to "Drama",
+        "$mainUrl/movies_cat/comedy/"           to "Comedy",
+        "$mainUrl/movies_cat/thriller/"         to "Thriller",
+        "$mainUrl/movies_cat/horror/"           to "Horror",
+        "$mainUrl/movies_cat/romance/"          to "Romance",
+        "$mainUrl/movies_cat/anime/"            to "Anime",
+        "$mainUrl/movies_cat/sci-fi/"           to "Sci-Fi",
+        "$mainUrl/movies_cat/adventure/"        to "Adventure",
+        "$mainUrl/movies_cat/family/"           to "Family",
+    )
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val url = if (page == 1) request.data
+                  else request.data.trimEnd('/') + "/page/$page/"
+        val doc = app.get(url).document
+        val items = doc.parseCardItems()
+        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+    }
+
+    // ─── Search ───────────────────────────────────────────────────────────────
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val doc = app.get("$mainUrl/?s=${query.encodeToUri()}").document
+        return doc.parseCardItems()
+    }
+
+    // ─── Card parser (home, listing, search pages) ───────────────────────────
+    //
+    // The site uses two card layouts, both confirmed from live HTML:
+    //
+    // Layout A — thumbnail grid (movie/TV listing pages):
+    //   <a href="/movie/slug/"><img src="..."/></a>
+    //   <h6><a href="/movie/slug/">Title</a></h6>
+    //
+    // Layout B — featured horizontal cards (home page spotlight):
+    //   <h3><a href="/movie/slug/">Title</a></h3>  with nearby <img>
+    //
+    // We collect every h6>a and h3>a that has a /movie/ or /tv_shows/ href,
+    // then pair each with the nearest image element.
+
+    private fun Document.parseCardItems(): List<SearchResponse> {
+        val seen   = mutableSetOf<String>()
+        val result = mutableListOf<SearchResponse>()
+
+        // Grab all anchor tags that link to a content page
+        select("a[href]").forEach { anchor ->
+            val href  = anchor.attr("abs:href")
+            if (!href.contains("/movie/") && !href.contains("/tv_shows/")) return@forEach
+            if (!seen.add(href)) return@forEach
+
+            // Title: text of this anchor, or the nearest h6/h3/h2 that wraps it
+            val title = anchor.text().trim()
+                .ifEmpty { anchor.parent()?.text()?.trim() }
+                ?.takeIf { it.isNotEmpty() && it.length > 1 }
+                ?: return@forEach
+
+            // Poster: look in the parent container for any img tag
+            val poster = anchor.parent()?.let { container ->
+                // Walk up at most 3 levels to find an img
+                var node: Element? = container
+                var img: Element? = null
+                repeat(4) {
+                    img = img ?: node?.selectFirst("img")
+                    node = node?.parent()
+                }
+                img
+            }?.let { img ->
+                listOf("data-src", "data-lazy-src", "src")
+                    .map { img.attr(it) }
+                    .firstOrNull { it.startsWith("http") && it.contains("uploads") }
+            }
+
+            val isTv = href.contains("/tv_shows/")
+            if (isTv) {
+                result += newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                    this.posterUrl = poster
+                }
+            } else {
+                result += newMovieSearchResponse(title, href, TvType.Movie) {
+                    this.posterUrl = poster
+                }
+            }
+        }
+        return result
+    }
+
+    // ─── Detail page ─────────────────────────────────────────────────────────
+
+    override suspend fun load(url: String): LoadResponse? {
+        val doc = app.get(url).document
+
+        // ── Title ──────────────────────────────────────────────────────────
+        // On movie page: <h1>Ghosting Gloria</h1>
+        // On TV show page: <h1>Murder Mindfully – [Hindi Dubbed]</h1>
+        val title = doc.selectFirst("h1")?.text()?.trim() ?: return null
+
+        // ── Poster ─────────────────────────────────────────────────────────
+        // og:image meta tag holds the clean poster URL
+        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
+            ?.takeIf { it.startsWith("http") }
+            ?: doc.selectFirst(".elementor-widget-image img, article img")
+                ?.attr("src")?.takeIf { it.startsWith("http") }
+
+        // ── Description ────────────────────────────────────────────────────
+        // Confirmed: plain paragraph text after the title block
+        val description = doc.select("p").firstOrNull { p ->
+            p.text().length > 60 &&
+            !p.text().contains("Show More") &&
+            !p.text().contains("Copyright") &&
+            !p.text().contains("Privacy")
+        }?.text()?.trim()
+
+        // ── Year + Duration ────────────────────────────────────────────────
+        // Confirmed pattern: "2022 | 113 mins" in a text node near the title
+        // We look in the raw text of the page for these patterns
+        val rawMeta = doc.body().text()
+        val year = Regex("""(?<!\d)(20\d{2}|19\d{2})(?!\d)""")
+            .find(rawMeta)?.value?.toIntOrNull()
+        val duration = Regex("""(\d{2,3})\s*mins?""", RegexOption.IGNORE_CASE)
+            .find(rawMeta)?.groupValues?.get(1)?.toIntOrNull()
+
+        // ── Genres ─────────────────────────────────────────────────────────
+        // Confirmed: <a href="/movies_cat/comedy/">Comedy</a>
+        //            <a href="/tv_shows_cat/crime/">Crime</a>
+        val genres = doc.select(
+            "a[href*=/movies_cat/], a[href*=/tv_shows_cat/]"
+        ).map { it.text().trim() }
+            .filter { it.isNotEmpty() && it.length < 40 }
+            .distinct()
+
+        // ── Cast ───────────────────────────────────────────────────────────
+        // Confirmed: <a href="/person/stefania-tortorella/">Stefania Tortorella</a>
+        val actors = doc.select("a[href*=/person/]")
+            .map { Actor(it.text().trim()) }
+            .filter { it.name.isNotEmpty() }
+            .distinctBy { it.name }
+
+        // ── Trailer ────────────────────────────────────────────────────────
+        // Confirmed: <a href="https://www.youtube.com/watch?v=...">Trailer</a>
+        val trailer = doc.selectFirst("a[href*=youtube.com/watch]")?.attr("href")
+
+        // ── Detect content type ────────────────────────────────────────────
+        val isTv = url.contains("/tv_shows/")
+
+        return if (!isTv) {
+            // ── MOVIE ──────────────────────────────────────────────────────
+            // The movie page carries its own HLS URL — pass the page URL as data
+            newMovieLoadResponse(title, url, TvType.Movie, url) {
+                this.posterUrl = poster
+                this.plot      = description
+                this.year      = year
+                this.duration  = duration
+                this.tags      = genres
+                addActors(actors)
+                trailer?.let { addTrailer(it) }
+            }
+        } else {
+            // ── TV SHOW ────────────────────────────────────────────────────
+            val episodes = scrapeEpisodes(doc, url)
+            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
+                this.plot      = description
+                this.year      = year
+                this.tags      = genres
+                addActors(actors)
+                trailer?.let { addTrailer(it) }
+            }
+        }
+    }
+
+    // ─── Episode scraper ──────────────────────────────────────────────────────
+    //
+    // Confirmed from live TV show page (Murder Mindfully):
+    //
+    //   Season tabs: <a href="#">Season 1</a>  <a href="#">Season 2</a>
+    //
+    //   Episode cards (inline on page):
+    //     <a href="/episodes/breathing/"> ... <h6>Breathing</h6> </a>
+    //     Each card also has a number: "1", "2" etc as plain text
+    //
+    //   All-episodes page: {show_url}episodes  (full list)
+    //
+    // Season detection: breadcrumb contains
+    //   /tv_shows/murder-mindfully/episodes/?season=1
+
+    private suspend fun scrapeEpisodes(doc: Document, showUrl: String): List<Episode> {
+        val episodes = mutableListOf<Episode>()
+
+        // Step 1: Collect season numbers from season tab links
+        val seasonLinks = doc.select("a[href*=?season=]")
+            .mapNotNull { Regex("""season=(\d+)""").find(it.attr("href"))?.groupValues?.get(1)?.toInt() }
+            .distinct().sorted()
+
+        val seasonsToFetch = if (seasonLinks.isEmpty()) listOf(1) else seasonLinks
+
+        for (season in seasonsToFetch) {
+            // The full episode list for each season lives at:
+            //   {showUrl}episodes/?season={n}
+            val listUrl = "${showUrl.trimEnd('/')}episodes/?season=$season"
+            val listDoc = try {
+                app.get(listUrl).document
+            } catch (e: Exception) {
+                doc  // Fall back to already-loaded doc for season 1
+            }
+
+            // Episode cards: confirmed selector  a[href*=/episodes/]
+            // Title is inside h6, episode number is text node before/alongside
+            val epAnchors = listDoc.select("a[href*=/episodes/]")
+                .distinctBy { it.attr("abs:href") }
+
+            epAnchors.forEachIndexed { idx, anchor ->
+                val href = anchor.attr("abs:href").takeIf { it.isNotEmpty() } ?: return@forEachIndexed
+
+                // Episode title: h6 text inside the card, or the anchor's own text
+                val epTitle = anchor.selectFirst("h6")?.text()?.trim()
+                    ?: anchor.text().trim().takeIf { it.isNotEmpty() }
+
+                // Episode number: a numeric-only sibling or prefix text, fallback idx+1
+                val epNumText = anchor.previousElementSibling()?.text()?.trim()
+                    ?: anchor.selectFirst("[class*=num], [class*=number]")?.text()?.trim()
+                val epNum = epNumText?.filter(Char::isDigit)?.toIntOrNull() ?: (idx + 1)
+
+                // Thumbnail from img inside the card
+                val thumb = anchor.selectFirst("img")?.let { img ->
+                    listOf("data-src", "src").map { img.attr(it) }
+                        .firstOrNull { it.startsWith("http") }
+                }
+
+                episodes += newEpisode(href) {
+                    this.season  = season
+                    this.episode = epNum
+                    this.name    = epTitle
+                    this.posterUrl = thumb
+                }
+            }
+        }
+
+        return episodes
+    }
+
+    // ─── Video links ──────────────────────────────────────────────────────────
+    //
+    // Confirmed from live pages (movie + episode):
+    //
+    //   The HLS URL appears as a PLAIN TEXT node right before <video> tag:
+    //     https://www.ftpbd.net/wp-content/hls-file/Ghosting-Gloria-.../index.m3u8
+    //
+    //   The <video> tag itself has no src attribute — the URL is a text node
+    //   in the same containing div, parsed by the site's JS player.
+    //
+    //   Download links listed as:
+    //     <a>Ghosting Gloria (2021) Hindi Dubbed WEBDL</a>  (href="#" but text names the file)
+    //   These are not direct download URLs — they trigger JS.
+    //
+    //   For episodes: same HLS pattern, e.g.
+    //     https://www.ftpbd.net/wp-content/hls-file/Murder-Mindfully-S01E01-.../index.m3u8
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val doc  = app.get(data).document
+        val html = doc.html()
+
+        // ── PRIMARY: HLS .m3u8 URL in page source ─────────────────────────
+        // Confirmed: appears as plain text / JS string in the page
+        // Pattern: https://www.ftpbd.net/wp-content/hls-file/...index.m3u8
+        val hlsUrls = Regex(
+            """https?://(?:www\.)?ftpbd\.net/wp-content/hls-file/[^\s"'<>]+\.m3u8"""
+        ).findAll(html).map { it.value }.toSet()
+
+        hlsUrls.forEach { m3u8 ->
+            // Infer quality from the filename (e.g. "1080p" or "720p")
+            val quality = when {
+                m3u8.contains("1080", ignoreCase = true) -> Qualities.P1080.value
+                m3u8.contains("720",  ignoreCase = true) -> Qualities.P720.value
+                m3u8.contains("480",  ignoreCase = true) -> Qualities.P480.value
+                else                                     -> Qualities.Unknown.value
+            }
+            callback(
+                ExtractorLink(
+                    source  = name,
+                    name    = "$name HLS",
+                    url     = m3u8,
+                    referer = mainUrl,
+                    quality = quality,
+                    isM3u8  = true
+                )
+            )
+        }
+
+        // ── SECONDARY: any other .m3u8 URLs elsewhere on the page ─────────
+        Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""")
+            .findAll(html)
+            .map { it.value }
+            .filter { it !in hlsUrls }   // avoid duplicates
+            .forEach { url ->
+                callback(
+                    ExtractorLink(
+                        source  = name,
+                        name    = "$name HLS (alt)",
+                        url     = url,
+                        referer = mainUrl,
+                        quality = Qualities.Unknown.value,
+                        isM3u8  = true
+                    )
+                )
+            }
+
+        // ── TERTIARY: raw .mp4 direct links ───────────────────────────────
+        Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").findAll(html).forEach { m ->
+            val quality = when {
+                m.value.contains("1080") -> Qualities.P1080.value
+                m.value.contains("720")  -> Qualities.P720.value
+                m.value.contains("480")  -> Qualities.P480.value
+                else                     -> Qualities.Unknown.value
+            }
+            callback(
+                ExtractorLink(
+                    source  = name,
+                    name    = "$name MP4",
+                    url     = m.value,
+                    referer = mainUrl,
+                    quality = quality,
+                    isM3u8  = false
+                )
+            )
+        }
+
+        // ── QUATERNARY: iframe embeds (fallback for any external player) ───
+        doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
+            val src = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
+            if (src.startsWith("http") && !src.contains("ftpbd.net")) {
+                loadExtractor(src, data, subtitleCallback, callback)
+            }
+        }
+
+        // ── SUBTITLE scan ─────────────────────────────────────────────────
+        Regex("""https?://[^\s"'<>]+\.(?:vtt|srt)[^\s"'<>]*""").findAll(html).forEach { m ->
+            subtitleCallback(SubtitleFile("English", m.value))
+        }
+
+        return true
+    }
+}
